@@ -1,3 +1,5 @@
 artland-scraper/.env
 *.html
 *.csv
+.env
+credentials.json

@@ -1,6 +1,4 @@
 import csv
-import json
-import os
 import re
 import time
 from pathlib import Path
@@ -9,15 +7,7 @@ from urllib.parse import urljoin, urlparse
 
 import requests
 from bs4 import BeautifulSoup
-from dotenv import load_dotenv
-from google.oauth2.service_account import Credentials
-from googleapiclient.discovery import build
 
-load_dotenv()
-
-SHEET_ID = os.getenv("GOOGLE_SHEET_ID", "").strip()
-SA_JSON_PATH = os.getenv("GOOGLE_SERVICE_ACCOUNT_JSON", "").strip()
-STAGING_TAB = os.getenv("GOOGLE_STAGING_TAB", "staging").strip()
 BASE_URL = "https://www.citysystems.com.sa"
 
 HEADERS = [
@@ -102,6 +92,26 @@ def append_checkpoint(checkpoint_path: Path, product_url: str) -> None:
         f.write(product_url + "\n")
 
 
+def extract_description(soup: BeautifulSoup) -> str:
+    """
+    Text of the page's "Description" tab, one line per heading or bullet.
+    Returns "" when the site has no description, never other page text.
+    """
+    panel = soup.select_one("#des-details1 .product-description-wrapper")
+    if not panel:
+        return ""
+
+    # Mark block edges so bullets don't run together once whitespace is collapsed.
+    mark = "\x1e"
+    for br in panel.find_all("br"):
+        br.replace_with(mark)
+    for block in panel.find_all(["h1", "h2", "h3", "h4", "h5", "h6", "p", "li", "div", "tr"]):
+        block.insert(0, mark)
+        block.append(mark)
+    lines = (clean_text(part) for part in panel.get_text().split(mark))
+    return "\n".join(line for line in lines if line)
+
+
 def extract_product(html: str, product_url: str, sr_no: int) -> Dict[str, str]:
     soup = BeautifulSoup(html, "html.parser")
 
@@ -110,18 +120,18 @@ def extract_product(html: str, product_url: str, sr_no: int) -> Dict[str, str]:
         if soup.select_one("[data-sku]")
         else re.sub(r".*[?&]sku=", "", product_url)
     )
-    name = clean_text(soup.select_one("h1").get_text() if soup.select_one("h1") else sku)
+    name_el = soup.select_one(".product-details-content h2")
+    name = clean_text(name_el.get_text() if name_el else "") or sku
     price_el = soup.select_one(".price, [itemprop='price']")
     price = clean_text(price_el.get_text() if price_el else "")
 
-    img_el = soup.select_one("img.product-image, .product-gallery img, main img")
+    img_el = soup.select_one(".product-details-img img")
     raw_img = img_el.get("src") if img_el else ""
     image_url, img_flag = classify_image_url(normalize_url(raw_img))
 
     category = "CCTV Systems"
     subcategory = ""
-    desc_el = soup.select_one(".description, [itemprop='description']")
-    description = clean_text(desc_el.get_text() if desc_el else f"{sku} | {name}")
+    description = extract_description(soup)
 
     flags: List[str] = []
     if img_flag:
@@ -153,73 +163,11 @@ def write_staging_csv(records: List[Dict[str, str]], output_csv: Path) -> None:
         writer.writerows(records)
 
 
-def get_sheets_service():
-    if not SHEET_ID or not SA_JSON_PATH:
-        raise RuntimeError("Set GOOGLE_SHEET_ID and GOOGLE_SERVICE_ACCOUNT_JSON in .env")
-    creds = Credentials.from_service_account_file(
-        SA_JSON_PATH,
-        scopes=["https://www.googleapis.com/auth/spreadsheets"],
-    )
-    return build("sheets", "v4", credentials=creds)
-
-
-def ensure_tab_exists(service, tab_name: str) -> None:
-    meta = service.spreadsheets().get(spreadsheetId=SHEET_ID).execute()
-    existing = {s["properties"]["title"] for s in meta.get("sheets", [])}
-    if tab_name not in existing:
-        service.spreadsheets().batchUpdate(
-            spreadsheetId=SHEET_ID,
-            body={"requests": [{"addSheet": {"properties": {"title": tab_name}}}]},
-        ).execute()
-
-
-def push_staging(records: List[Dict[str, str]]) -> None:
-    service = get_sheets_service()
-    ensure_tab_exists(service, STAGING_TAB)
-
-    existing_resp = (
-        service.spreadsheets()
-        .values()
-        .get(spreadsheetId=SHEET_ID, range=f"{STAGING_TAB}!A1:K")
-        .execute()
-    )
-    existing_rows = existing_resp.get("values", [])
-
-    # Preserve existing human review_status and client_notes keyed by product_url
-    preserved: Dict[str, Tuple[str, str]] = {}
-    for row in existing_rows[1:]:
-        url_key = row[7].strip() if len(row) > 7 else ""
-        if url_key:
-            rev = row[9] if len(row) > 9 else ""
-            notes = row[10] if len(row) > 10 else ""
-            if rev or notes:
-                preserved[url_key] = (rev, notes)
-
-    merged_rows: List[List[str]] = [HEADERS]
-    for rec in records:
-        url_key = rec["product_url"].strip()
-        if url_key in preserved:
-            rev, notes = preserved[url_key]
-            if rev:
-                rec["review_status"] = rev
-            if notes:
-                rec["client_notes"] = notes
-        merged_rows.append([rec.get(col, "") for col in HEADERS])
-
-    service.spreadsheets().values().update(
-        spreadsheetId=SHEET_ID,
-        range=f"{STAGING_TAB}!A1",
-        valueInputOption="USER_ENTERED",
-        body={"values": merged_rows},
-    ).execute()
-
-
 def run_batch(
     urls_file: Path = Path("urls.txt"),
     output_csv: Path = Path("staging.csv"),
     checkpoint_file: Path = Path("scraped_urls.log"),
     delay_sec: float = 0.6,
-    sync_sheets: bool = False,
 ) -> None:
     urls = load_urls(urls_file)
     done = load_done_urls(checkpoint_file)
@@ -239,11 +187,9 @@ def run_batch(
         time.sleep(delay_sec)
 
     write_staging_csv(records, output_csv)
-    if sync_sheets:
-        push_staging(records)
 
     print(f"Scraped {len(records)} new URLs -> {output_csv}")
 
 
 if __name__ == "__main__":
-    run_batch(sync_sheets=os.getenv("SYNC_SHEETS", "false").lower() == "true")
+    run_batch()
