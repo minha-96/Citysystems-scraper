@@ -2,30 +2,54 @@
 
     python app.py      then open http://127.0.0.1:5000
 
-Only reachable from this computer. credentials.json is read by sheets_sync.py on
-the server and is never sent to the browser.
+Run that way, it is only reachable from this computer. To host it, run
+"gunicorn app:app" with these environment variables (also read from .env):
+    APP_PASSWORD    required when hosted, optional locally; any username works
+    ALLOWED_HOSTS   the site's host name(s), comma-separated, e.g. myapp.example.com
+
+sheets_sync.py loads the Google credentials
+(credentials.json or GOOGLE_CREDENTIALS_JSON) and the SHEET_ID and TAB_NAME
+defaults on the server. Credentials are never sent to the browser.
 """
+import hmac
+import os
 import re
 from urllib.parse import urlparse
 
 import requests
-from flask import Flask, jsonify, render_template, request
+from flask import Flask, Response, jsonify, render_template, request
 
 import scraper
-import sheets_sync
+import sheets_sync  # also loads .env
 
 HOST, PORT = "127.0.0.1", 5000
 
 app = Flask(__name__)
 # Refuse other host names, so a website can't reach this app through the browser.
-app.config["TRUSTED_HOSTS"] = ["127.0.0.1", "localhost"]
+app.config["TRUSTED_HOSTS"] = ["127.0.0.1", "localhost"] + [
+    host.split("://")[-1].strip(" /")
+    for host in os.getenv("ALLOWED_HOSTS", "").split(",") if host.strip()
+]
+APP_PASSWORD = os.getenv("APP_PASSWORD", "").strip()
 
 SITE_HOST = urlparse(scraper.BASE_URL).hostname
-ALLOWED_HOSTS = {SITE_HOST, SITE_HOST.removeprefix("www.")}
+PRODUCT_HOSTS = {SITE_HOST, SITE_HOST.removeprefix("www.")}
 
 
 class UserError(Exception):
     """A problem to show in the page."""
+
+
+@app.before_request
+def require_password():
+    if not APP_PASSWORD:
+        if __name__ == "__main__":
+            return None  # started with "python app.py": local only
+        return Response("Set APP_PASSWORD to use this app.", 503)
+    given = (request.authorization and request.authorization.password) or ""
+    if hmac.compare_digest(given.encode(), APP_PASSWORD.encode()):
+        return None
+    return Response("Password required.", 401, {"WWW-Authenticate": 'Basic realm="Product scraper"'})
 
 
 @app.errorhandler(UserError)
@@ -48,7 +72,7 @@ def parse_product_url(raw):
         url = "https://" + url
     url = scraper.canonical_product_url(url)
     parsed = urlparse(url)
-    if parsed.scheme not in ("http", "https") or parsed.hostname not in ALLOWED_HOSTS:
+    if parsed.scheme not in ("http", "https") or parsed.hostname not in PRODUCT_HOSTS:
         raise UserError(f"Only {SITE_HOST} product links are supported.")
     if not parsed.path.startswith("/single-item") or not scraper.sku_from_url(url):
         raise UserError("Not a product link (expected /single-item?sku=...).")
