@@ -3,3 +3,5 @@ artland-scraper/.env
 *.csv
 .env
 credentials.json
+__pycache__/
+!artland-scraper/templates/*.html

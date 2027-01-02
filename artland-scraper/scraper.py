@@ -3,7 +3,7 @@ import re
 import time
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
-from urllib.parse import urljoin, urlparse
+from urllib.parse import parse_qs, quote, urljoin, urlparse
 
 import requests
 from bs4 import BeautifulSoup
@@ -32,6 +32,24 @@ def normalize_url(raw_url: Optional[str]) -> str:
     if not cleaned or cleaned.lower().endswith("/none"):
         return urljoin(BASE_URL, cleaned) if cleaned else ""
     return urljoin(BASE_URL, cleaned)
+
+
+def sku_from_url(url: str) -> str:
+    return clean_text(parse_qs(urlparse(url).query).get("sku", [""])[0])
+
+
+def canonical_product_url(url: str) -> str:
+    """
+    One URL per product: /single-item/en?sku=X and /single-item/ar?sku=X both
+    become /single-item?sku=X, the form used to match rows in the sheet.
+    """
+    full_url = normalize_url(url)
+    sku = sku_from_url(full_url)
+    parsed = urlparse(full_url)
+    same_site = (parsed.hostname or "").removeprefix("www.") == urlparse(BASE_URL).hostname.removeprefix("www.")
+    if not sku or not same_site or not parsed.path.startswith("/single-item"):
+        return full_url
+    return f"{BASE_URL}/single-item?sku={quote(sku, safe='/(),')}"
 
 
 def classify_image_url(image_url: str) -> Tuple[str, Optional[str]]:
@@ -70,7 +88,7 @@ def load_urls(urls_file: Path) -> List[str]:
         item = line.strip()
         if not item or item.startswith("#"):
             continue
-        full_url = normalize_url(item)
+        full_url = canonical_product_url(item)
         if full_url not in seen:
             seen.add(full_url)
             urls.append(full_url)
@@ -112,13 +130,19 @@ def extract_description(soup: BeautifulSoup) -> str:
     return "\n".join(line for line in lines if line)
 
 
+def new_session() -> requests.Session:
+    session = requests.Session()
+    session.headers.update({"User-Agent": "Mozilla/5.0 (ArtlandCatalogSync/1.0)"})
+    return session
+
+
 def extract_product(html: str, product_url: str, sr_no: int) -> Dict[str, str]:
     soup = BeautifulSoup(html, "html.parser")
 
     sku = clean_text(
         (soup.select_one("[data-sku]") or {}).get("data-sku")
         if soup.select_one("[data-sku]")
-        else re.sub(r".*[?&]sku=", "", product_url)
+        else sku_from_url(product_url) or product_url
     )
     name_el = soup.select_one(".product-details-content h2")
     name = clean_text(name_el.get_text() if name_el else "") or sku
@@ -173,8 +197,7 @@ def run_batch(
     done = load_done_urls(checkpoint_file)
     records: List[Dict[str, str]] = []
 
-    session = requests.Session()
-    session.headers.update({"User-Agent": "Mozilla/5.0 (ArtlandCatalogSync/1.0)"})
+    session = new_session()
 
     for idx, url in enumerate(urls, start=1):
         if url in done:

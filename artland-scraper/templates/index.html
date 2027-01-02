@@ -1,0 +1,205 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Product scraper</title>
+<link rel="icon" href="data:,">
+<style>
+  :root { --ink:#1d2733; --muted:#5d6b7a; --line:#d9e0e7; --bg:#f4f6f8; --accent:#17603f; --warn:#8a4b00; --warn-bg:#fff3d9; --bad:#a32020; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--ink); font:15px/1.5 "Segoe UI",system-ui,sans-serif; }
+  main { max-width:1240px; margin:0 auto; padding:28px 20px 60px; }
+  h1 { font-size:24px; margin:0 0 20px; }
+  form, .results { background:#fff; border:1px solid var(--line); border-radius:8px; padding:20px; margin-bottom:20px; }
+  label { display:block; font-weight:600; margin-bottom:6px; }
+  textarea, input { width:100%; padding:9px 11px; border:1px solid #a9b5c1; border-radius:6px; font:14px/1.5 Consolas,monospace; color:inherit; background:#fff; }
+  textarea { min-height:130px; resize:vertical; }
+  .fields { display:grid; grid-template-columns:2fr 1fr; gap:16px; margin:16px 0; }
+  .actions { display:flex; flex-wrap:wrap; gap:10px; }
+  button { padding:10px 18px; border:1px solid var(--accent); border-radius:6px; font:600 15px "Segoe UI",system-ui,sans-serif; cursor:pointer; background:#fff; color:var(--accent); }
+  button.primary { background:var(--accent); color:#fff; }
+  button:disabled { opacity:.45; cursor:not-allowed; }
+  :focus-visible { outline:3px solid #7fb89c; outline-offset:1px; }
+  #status { margin:14px 0 0; min-height:1.5em; color:var(--muted); }
+  #status.error { color:var(--bad); font-weight:600; }
+  #status.done { color:var(--accent); font-weight:600; }
+  #failures { color:var(--bad); margin:8px 0 0; padding-left:20px; overflow-wrap:anywhere; }
+  #failures:empty { display:none; }
+  .results h2 { font-size:18px; margin:0 0 12px; }
+  .scroll { overflow-x:auto; }
+  table { width:100%; min-width:1000px; border-collapse:collapse; font-size:14px; }
+  th, td { text-align:left; vertical-align:top; padding:10px; border-bottom:1px solid var(--line); }
+  th { color:var(--muted); font-weight:600; white-space:nowrap; }
+  td.sku { font-family:Consolas,monospace; overflow-wrap:anywhere; max-width:190px; }
+  td.description { width:32%; }
+  td.warn { background:var(--warn-bg); }
+  .warning { display:block; color:var(--warn); font-weight:600; }
+  .text { white-space:pre-line; max-height:7.5em; overflow-y:auto; }
+  td img { display:block; width:84px; height:84px; object-fit:contain; margin-bottom:4px; }
+  a { color:var(--accent); }
+  @media (max-width:640px) { .fields { grid-template-columns:1fr; } }
+</style>
+</head>
+<body>
+<main>
+  <h1>Product scraper</h1>
+
+  <form id="form">
+    <label for="urls">Product URLs, one per line</label>
+    <textarea id="urls" spellcheck="false" placeholder="https://www.citysystems.com.sa/single-item?sku=NK42W0H"></textarea>
+    <div class="fields">
+      <div><label for="sheet-id">Google Sheet ID</label><input id="sheet-id" value="{{ sheet_id }}" spellcheck="false"></div>
+      <div><label for="tab-name">Tab name</label><input id="tab-name" value="{{ tab_name }}" spellcheck="false"></div>
+    </div>
+    <div class="actions">
+      <button class="primary" id="scrape" type="submit">Scrape &amp; Preview</button>
+      <button id="push" type="button" disabled>Push to Google Sheet</button>
+    </div>
+    <p id="status" role="status"></p>
+    <ul id="failures"></ul>
+  </form>
+
+  <section class="results" id="results" hidden>
+    <h2 id="results-title"></h2>
+    <div class="scroll">
+      <table>
+        <thead><tr><th>SKU</th><th>Name</th><th>Category</th><th>Price</th><th>Image</th><th>Description</th></tr></thead>
+        <tbody id="rows"></tbody>
+      </table>
+    </div>
+  </section>
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+const COLUMNS = ["sku", "name", "category", "price", "image_url", "description"];
+let results = [];  // [{product, warnings}]
+
+function setStatus(text, kind = "") {
+  $("status").textContent = text;
+  $("status").className = kind;
+}
+
+function setBusy(busy) {
+  for (const id of ["scrape", "urls", "sheet-id", "tab-name"]) $(id).disabled = busy;
+  $("push").disabled = busy || !results.length;
+}
+
+async function post(path, body) {
+  let response;
+  try {
+    response = await fetch(path, {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify(body),
+    });
+  } catch {
+    throw new Error("The app is not responding. Is it still running?");
+  }
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(data.error || `Unexpected error (${response.status}). See the terminal.`);
+  return data;
+}
+
+// Scraped text only ever goes in through textContent, never as HTML.
+function element(tag, text, className) {
+  const node = document.createElement(tag);
+  if (text) node.textContent = text;
+  if (className) node.className = className;
+  return node;
+}
+
+function link(href, text) {
+  const node = element("a", text);
+  node.href = href;
+  node.target = "_blank";
+  node.rel = "noopener noreferrer";
+  return node;
+}
+
+function renderRow({product, warnings}) {
+  const row = element("tr");
+  for (const column of COLUMNS) {
+    const cell = element("td", "", column);
+    const value = product[column];
+    const problems = warnings.filter(w => w.column === column);
+    if (column === "sku") {
+      cell.append(link(product.product_url, value));
+    } else if (column === "image_url" && /^https?:/.test(value)) {
+      if (!problems.length) {
+        const image = element("img");
+        image.src = value;
+        image.alt = "";
+        image.loading = "lazy";
+        image.referrerPolicy = "no-referrer";
+        cell.append(image);
+      }
+      cell.append(link(value, "Open image"));
+    } else if (value) {
+      cell.append(element("div", value, "text"));
+    }
+    if (problems.length) cell.classList.add("warn");
+    for (const problem of problems) cell.append(element("span", "⚠ " + problem.text, "warning"));
+    row.append(cell);
+  }
+  $("rows").append(row);
+}
+
+function renderTitle() {
+  const flagged = results.filter(r => r.warnings.length).length;
+  $("results").hidden = !results.length;
+  $("results-title").textContent = `Preview: ${results.length} product${results.length === 1 ? "" : "s"}, ${flagged} with warnings`;
+}
+
+$("form").addEventListener("submit", async event => {
+  event.preventDefault();
+  const urls = [...new Set($("urls").value.split("\n").map(u => u.trim()).filter(Boolean))];
+  if (!urls.length) return setStatus("Paste at least one product URL.", "error");
+
+  results = [];
+  $("rows").replaceChildren();
+  $("failures").replaceChildren();
+  renderTitle();
+  setBusy(true);
+  const seen = new Set();
+  let failed = 0, repeated = 0;
+  for (const [i, url] of urls.entries()) {
+    setStatus(`Scraping ${i + 1} of ${urls.length}…`);
+    if (i) await new Promise(done => setTimeout(done, 600));  // be gentle with the site
+    try {
+      const result = await post("/api/scrape", {url});
+      if (seen.has(result.product.product_url)) { repeated++; continue; }
+      seen.add(result.product.product_url);
+      results.push(result);
+      renderRow(result);
+      renderTitle();
+    } catch (error) {
+      failed++;
+      $("failures").append(element("li", `${url}: ${error.message}`));
+    }
+  }
+  setBusy(false);
+  setStatus(`Scraped ${results.length}, failed ${failed}` + (repeated ? `, repeated links ignored ${repeated}` : "") + "."
+    + (results.length ? " Nothing has been pushed yet." : ""), results.length ? "" : "error");
+});
+
+$("push").addEventListener("click", async () => {
+  setBusy(true);
+  setStatus("Pushing to Google Sheet…");
+  try {
+    const r = await post("/api/push", {
+      sheet_id: $("sheet-id").value,
+      tab_name: $("tab-name").value,
+      products: results.map(result => result.product),
+    });
+    setStatus(`Sync complete. Added: ${r.added} · Updated: ${r.updated} (${r.cells} cells) · Unchanged: ${r.unchanged}`
+      + (r.skipped ? ` · Skipped: ${r.skipped}` : ""), "done");
+  } catch (error) {
+    setStatus(error.message, "error");
+  }
+  setBusy(false);
+});
+</script>
+</body>
+</html>

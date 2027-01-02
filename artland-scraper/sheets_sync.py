@@ -13,7 +13,9 @@ import sys
 from pathlib import Path
 
 import gspread
+from google.auth.exceptions import GoogleAuthError
 from gspread.utils import ValueRenderOption, rowcol_to_a1
+from requests.exceptions import RequestException
 
 HERE = Path(__file__).resolve().parent
 CSV_PATH = HERE / "staging.csv"
@@ -51,20 +53,30 @@ def row_key(row):
     return ("url", url) if url else ("sku", sku) if sku else None
 
 
+class SyncError(Exception):
+    """A sync problem with a message that is safe to show to the user."""
+
+
+def index_products(records):
+    """Key scraped records for matching; return (products, skipped, duplicates)."""
+    products, skipped, duplicates = {}, 0, 0
+    for raw in records:
+        product = {RENAMES.get(c, c): to_text(v) for c, v in raw.items() if c}
+        key = row_key(product)
+        if key is None:
+            skipped += 1
+            continue
+        duplicates += key in products
+        products[key] = product  # last one wins
+    return products, skipped, duplicates
+
+
 def load_products(path):
     """Return ({key: product}, CSV columns, skipped count, duplicate count)."""
-    products, skipped, duplicates = {}, 0, 0
     with path.open(newline="", encoding="utf-8-sig") as f:
         reader = csv.DictReader(f)
         columns = [RENAMES.get(c, c) for c in reader.fieldnames or []]
-        for raw in reader:
-            product = {RENAMES.get(c, c): to_text(v) for c, v in raw.items() if c}
-            key = row_key(product)
-            if key is None:
-                skipped += 1
-                continue
-            duplicates += key in products
-            products[key] = product  # last one wins
+        products, skipped, duplicates = index_products(reader)
     return products, columns, skipped, duplicates
 
 
@@ -73,7 +85,7 @@ def plan_sync(values, products):
     headers = [to_text(h) for h in values[0]] if values else []
     missing = [h for h in REQUIRED_HEADERS if h not in headers]
     if missing:
-        raise ValueError(f"Tab '{TAB_NAME}' is missing header(s): {', '.join(missing)}")
+        raise SyncError(f"The tab is missing header(s): {', '.join(missing)}")
 
     existing, last_sr_no = {}, 0
     for row_number, values_row in enumerate(values[1:], start=2):
@@ -127,6 +139,33 @@ def apply_sync(worksheet, row_count, new_rows, cell_updates):
         worksheet.batch_update(data, raw=True)
 
 
+def sync_products(products, sheet_id=SHEET_ID, tab_name=TAB_NAME, dry_run=False):
+    """Sync products to a tab; return (headers, new_rows, cell_updates, counts)."""
+    if not CREDENTIALS_PATH.exists():
+        raise SyncError("credentials.json not found next to sheets_sync.py.")
+    try:
+        client = gspread.service_account(
+            filename=str(CREDENTIALS_PATH),
+            scopes=["https://www.googleapis.com/auth/spreadsheets"],
+        )
+        worksheet = client.open_by_key(sheet_id).worksheet(tab_name)
+        values = worksheet.get_all_values(value_render_option=ValueRenderOption.unformatted)
+        new_rows, cell_updates, counts = plan_sync(values, products)
+        if not dry_run:
+            apply_sync(worksheet, len(values), new_rows, cell_updates)
+    except gspread.WorksheetNotFound:
+        raise SyncError(f"Tab '{tab_name}' not found in the sheet.") from None
+    except (gspread.SpreadsheetNotFound, PermissionError):
+        raise SyncError("Cannot open the sheet. Check the ID, and share the sheet (Editor) "
+                        "with the client_email in credentials.json.") from None
+    except gspread.exceptions.APIError as error:
+        raise SyncError(f"Google Sheets error: {error}") from error
+    except (GoogleAuthError, RequestException) as error:
+        raise SyncError("Could not reach or sign in to Google. Check your internet "
+                        "connection and credentials.json.") from error
+    return [to_text(h) for h in values[0]], new_rows, cell_updates, counts
+
+
 def print_preview(headers, new_rows, cell_updates):
     for row in new_rows:
         print(f"\n+ NEW ROW {row[headers.index('sku')]}")
@@ -143,30 +182,15 @@ def main():
     parser.add_argument("--dry-run", action="store_true", help="show changes without writing")
     args = parser.parse_args()
 
-    for path in (CSV_PATH, CREDENTIALS_PATH):
-        if not path.exists():
-            sys.exit(f"Error: file not found: {path}")
+    if not CSV_PATH.exists():
+        sys.exit(f"Error: file not found: {CSV_PATH}")
 
     products, csv_columns, skipped, duplicates = load_products(CSV_PATH)
     try:
-        client = gspread.service_account(
-            filename=str(CREDENTIALS_PATH),
-            scopes=["https://www.googleapis.com/auth/spreadsheets"],
-        )
-        worksheet = client.open_by_key(SHEET_ID).worksheet(TAB_NAME)
-        values = worksheet.get_all_values(value_render_option=ValueRenderOption.unformatted)
-        new_rows, cell_updates, counts = plan_sync(values, products)
-        if not args.dry_run:
-            apply_sync(worksheet, len(values), new_rows, cell_updates)
-    except gspread.WorksheetNotFound:
-        sys.exit(f"Error: tab '{TAB_NAME}' not found in the sheet.")
-    except (gspread.SpreadsheetNotFound, PermissionError):
-        sys.exit("Error: cannot open the sheet. Share it (Editor) with the "
-                 "client_email in credentials.json.")
-    except (gspread.exceptions.APIError, ValueError) as error:
+        headers, new_rows, cell_updates, counts = sync_products(products, dry_run=args.dry_run)
+    except SyncError as error:
         sys.exit(f"Error: {error}")
 
-    headers = [to_text(h) for h in values[0]]
     if args.dry_run:
         # Windows consoles may not be able to print every scraped character.
         sys.stdout.reconfigure(errors="replace")
